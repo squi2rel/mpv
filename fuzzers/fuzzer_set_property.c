@@ -68,7 +68,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     check_error(mpv_set_option_string(ctx, "vo", "null"));
     check_error(mpv_set_option_string(ctx, "ao", "null"));
 
-    initialize(ctx);
+    check_error(mpv_initialize(ctx));
 #endif
 
     int ret;
@@ -114,7 +114,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 #endif
 
 done:
-    destroy(ctx);
+    mpv_terminate_destroy(ctx);
 
     return 0;
 }

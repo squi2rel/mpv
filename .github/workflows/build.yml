@@ -97,9 +97,6 @@ jobs:
         id: build
         run: |
           ./ci/build-mingw64.sh meson pack
-          cat artifact/build-details.md >> "$GITHUB_STEP_SUMMARY"
-        env:
-          CONTAINER_ID: ${{ job.container.id }}
 
       - name: Print meson log
         if: ${{ failure() && steps.build.outcome == 'failure' }}
@@ -150,7 +147,7 @@ jobs:
         target: [win64, winarm64]
         variant: [gpl, lgpl]
     container:
-      image: ghcr.io/ffmpeg-builds/ffmpeg-builds/${{ matrix.target }}-${{ matrix.variant }}:latest
+      image: ghcr.io/btbn/ffmpeg-builds/${{ matrix.target }}-${{ matrix.variant }}:latest
       env:
         WINEPREFIX: /tmp/wine
     steps:
@@ -160,9 +157,6 @@ jobs:
         id: build
         run: |
           ./ci/build-mingw64-full.sh
-          cat artifact/build-details.md >> "$GITHUB_STEP_SUMMARY"
-        env:
-          CONTAINER_ID: ${{ job.container.id }}
 
       - name: Print meson log
         if: ${{ failure() && steps.build.outcome == 'failure' }}
@@ -289,7 +283,6 @@ jobs:
           Import-Module "$env:VS\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $env:VS -SkipAutomaticLocation -DevCmdArguments "-arch=${{ matrix.arch }} -host_arch=${{ matrix.arch }}"
           ./ci/build-win32.ps1
-          Get-Content build/build-details.md >> $env:GITHUB_STEP_SUMMARY
 
       - name: Print build log
         if: ${{ failure() && steps.build.outcome == 'failure' }}
@@ -328,7 +321,6 @@ jobs:
             build/mpv.???
             build/mpv-*.bat
             build/vulkan-*.dll
-            build/build-details.md
             !build/mpv.lib
             !build/mpv.pdb
 
@@ -358,18 +350,15 @@ jobs:
             homebrew: "956fbd2598f7b0bc3c7ef72edaa622e19415f6c9"
           - os: "macos-26"
             target-os: "macos-26-arm"
-          - os: "macos-26-intel"
-            target-os: "macos-26-intel"
-            homebrew: "d2c61af67cd857f003d0293cf1d26b59351a85f7"
+          - os: "macos-26"
+            target-os: "test"
+            swift: "-target arm64-apple-macosx10.15"
+            target: "10.15"
           - os: "xcode-27"
             target-os: "macos-27-arm"
             xcode: "Xcode_27.2"
             swift: "-target arm64-apple-macosx27.2"
             target: "27.2"
-          - os: "xcode-27"
-            target-os: "test"
-            swift: "-target arm64-apple-macosx10.15"
-            target: "10.15"
     steps:
       - uses: actions/checkout@v7
 
@@ -387,21 +376,6 @@ jobs:
         run: |
           sudo xcode-select -s /Applications/${{ matrix.xcode }}.app
 
-      - name: Get Cache Config
-        id: cache_config
-        run: |
-          echo "timestamp=`date +%s%N`" >> $GITHUB_OUTPUT
-          echo "prefix=$(brew --prefix)" >> $GITHUB_OUTPUT
-
-      - name: Restore cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ${{ steps.cache_config.outputs.prefix }}/Cellar/libplacebo
-            ${{ steps.cache_config.outputs.prefix }}/Cellar/ffmpeg-full
-          key: ${{ matrix.os }}-${{ steps.cache_config.outputs.timestamp }}
-          restore-keys: ${{ matrix.os }}-
-
       - name: Install dependencies
         run: |
           if [[ -n "${{ matrix.homebrew }}" ]]; then
@@ -417,19 +391,14 @@ jobs:
           brew install -q autoconf automake curl pkgconf libtool python freetype fribidi little-cms2 \
             luajit libass meson rust uchardet mujs molten-vk vulkan-loader vulkan-headers \
             libarchive libbluray libcaca libcdio-paranoia libdvdnav libdvdread libsixel rubberband vapoursynth zimg
-          brew install -q --only-dependencies libplacebo
-          brew deps ffmpeg-full | grep -v "^libplacebo$" | xargs brew install -q
-          brew list libplacebo &>/dev/null && brew upgrade --fetch-HEAD libplacebo || brew install -q --HEAD libplacebo
-          brew link libplacebo
-          brew list ffmpeg-full &>/dev/null && brew upgrade --fetch-HEAD ffmpeg-full || brew install -q --HEAD ffmpeg-full
+          brew install -q --HEAD libplacebo
+          brew install -q --HEAD ffmpeg-full
           brew link ffmpeg-full
-          brew cleanup -s
 
       - name: Build with meson
         id: build
         run: |
           ./ci/build-macos.sh
-          cat build-details.md >> "$GITHUB_STEP_SUMMARY"
         env:
           TRAVIS_OS_NAME: "${{ matrix.os }}"
           SWIFT_FLAGS: "${{ matrix.swift }}"
@@ -469,18 +438,7 @@ jobs:
         if: ${{ matrix.target-os != 'test' }}
         with:
           name: ${{ steps.artifact.outputs.name }}
-          path: |
-            mpv.tar.gz
-            build-details.md
-
-      - name: Save Cache
-        uses: actions/cache/save@v6
-        if: always()
-        with:
-          path: |
-            ${{ steps.cache_config.outputs.prefix }}/Cellar/libplacebo
-            ${{ steps.cache_config.outputs.prefix }}/Cellar/ffmpeg-full
-          key: ${{ matrix.os }}-${{ steps.cache_config.outputs.timestamp }}
+          path: mpv.tar.gz
 
   linux:
     runs-on: ubuntu-latest
@@ -614,7 +572,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Start OpenBSD VM
-        uses: cross-platform-actions/action@v1.8.0
+        uses: cross-platform-actions/action@v1.7.0
         with:
           operating_system: openbsd
           version: '7.8'
@@ -684,7 +642,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Start FreeBSD VM
-        uses: cross-platform-actions/action@v1.8.0
+        uses: cross-platform-actions/action@v1.7.0
         with:
           operating_system: freebsd
           version: '15.1'

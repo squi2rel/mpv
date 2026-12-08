@@ -52,7 +52,7 @@ local options = {
     suppress_osd = false,
 }
 
-require "mp.options".read_options(options, nil, function () end)
+require "mp.options".read_options(options)
 
 local cropdetect_label = mp.get_script_name() .. "-cropdetect"
 

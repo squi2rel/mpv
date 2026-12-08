@@ -45,48 +45,34 @@ static const struct native_resource_entry native_resource_map[] = {
     },
 };
 
-void libmpv_gpu_context_destroy(struct libmpv_gpu_context **pctx)
+static int init(struct render_backend *ctx, mpv_render_param *params)
 {
-    struct libmpv_gpu_context *ctx = *pctx;
-    if (!ctx)
-        return;
+    ctx->priv = talloc_zero(NULL, struct priv);
+    struct priv *p = ctx->priv;
 
-    ctx->fns->destroy(ctx);
-    talloc_free(ctx->priv);
-    talloc_free(ctx);
-    *pctx = NULL;
-}
-
-int libmpv_gpu_context_create(struct mpv_global *global, struct mp_log *log,
-                              mpv_render_param *params,
-                              struct libmpv_gpu_context **out)
-{
     char *api = get_mpv_render_param(params, MPV_RENDER_PARAM_API_TYPE, NULL);
     if (!api)
         return MPV_ERROR_INVALID_PARAMETER;
 
-    struct libmpv_gpu_context *ctx = NULL;
     for (int n = 0; context_backends[n]; n++) {
         const struct libmpv_gpu_context_fns *backend = context_backends[n];
         if (strcmp(backend->api_name, api) == 0) {
-            ctx = talloc_zero(NULL, struct libmpv_gpu_context);
-            *ctx = (struct libmpv_gpu_context){
-                .global = global,
-                .log = log,
+            p->context = talloc_zero(NULL, struct libmpv_gpu_context);
+            *p->context = (struct libmpv_gpu_context){
+                .global = ctx->global,
+                .log = ctx->log,
                 .fns = backend,
             };
             break;
         }
     }
 
-    if (!ctx)
+    if (!p->context)
         return MPV_ERROR_NOT_IMPLEMENTED;
 
-    int err = ctx->fns->init(ctx, params);
-    if (err < 0) {
-        libmpv_gpu_context_destroy(&ctx);
+    int err = p->context->fns->init(p->context, params);
+    if (err < 0)
         return err;
-    }
 
     for (int n = 0; params && params[n].type; n++) {
         if (params[n].type > 0 &&
@@ -97,23 +83,10 @@ int libmpv_gpu_context_create(struct mpv_global *global, struct mp_log *log,
                 &native_resource_map[params[n].type];
             void *data = params[n].data;
             if (entry->size)
-                data = talloc_memdup(ctx, data, entry->size);
-            ra_add_native_resource(ctx->ra_ctx->ra, entry->name, data);
+                data = talloc_memdup(p, data, entry->size);
+            ra_add_native_resource(p->context->ra_ctx->ra, entry->name, data);
         }
     }
-
-    *out = ctx;
-    return 0;
-}
-
-static int init(struct render_backend *ctx, mpv_render_param *params)
-{
-    ctx->priv = talloc_zero(NULL, struct priv);
-    struct priv *p = ctx->priv;
-
-    int err = libmpv_gpu_context_create(ctx->global, ctx->log, params, &p->context);
-    if (err < 0)
-        return err;
 
     p->renderer = gl_video_init(p->context->ra_ctx->ra, ctx->log, ctx->global);
 
@@ -258,11 +231,14 @@ static void destroy(struct render_backend *ctx)
 
     hwdec_devices_destroy(ctx->hwdec_devs);
 
-    libmpv_gpu_context_destroy(&p->context);
+    if (p->context) {
+        p->context->fns->destroy(p->context);
+        talloc_free(p->context->priv);
+        talloc_free(p->context);
+    }
 }
 
 const struct render_backend_fns render_backend_gpu = {
-    .renderer = MPV_RENDER_RENDERER_GPU,
     .init = init,
     .check_format = check_format,
     .set_parameter = set_parameter,
