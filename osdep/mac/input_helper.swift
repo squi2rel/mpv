@@ -63,6 +63,14 @@ class InputHelper: NSObject {
         .init(0, 0)
     ]
 
+    lazy var modifierBits: UInt32 = { return modifierMap.reduce(0) { $0 | $1.key } }()
+    let modifierMap: [(key: UInt32, modifier: NSEvent.ModifierFlags)] = [
+        (MP_KEY_MODIFIER_SHIFT, .shift),
+        (MP_KEY_MODIFIER_CTRL, .control),
+        (MP_KEY_MODIFIER_ALT, .option),
+        (MP_KEY_MODIFIER_META, .command)
+    ]
+
     init(_ input: OpaquePointer? = nil, _ option: OptionHelper? = nil) {
         super.init()
         self.input = input
@@ -97,7 +105,10 @@ class InputHelper: NSObject {
 
     @objc func processKey(event: NSEvent) -> Bool {
         if event.type != .keyDown && event.type != .keyUp { return false }
-        if NSApp.mainMenu?.performKeyEquivalent(with: event) ?? false || event.isARepeat { return true }
+        if NSApp.mainMenu?.performKeyEquivalent(with: event) ?? false ||
+           (event.type == .keyDown && event.isARepeat) {
+           return true
+        }
 
         return lock.withLock {
             let mpkey = lookup_keymap_table(keymap, Int32(event.keyCode))
@@ -175,7 +186,7 @@ class InputHelper: NSObject {
         }
     }
 
-    @discardableResult @objc func command(_ cmd: String) -> Bool {
+    @discardableResult func command(_ cmd: String) -> Bool {
         lock.withLock {
             guard let input = input else { return false }
             let cCmd = UnsafePointer<Int8>(strdup(cmd))
@@ -183,6 +194,15 @@ class InputHelper: NSObject {
             mp_input_queue_cmd(input, mpvCmd)
             free(UnsafeMutablePointer(mutating: cCmd))
             return true
+        }
+    }
+
+    func command(args: [String]) {
+        lock.withLock {
+            guard let input = input, !args.isEmpty else { return }
+            var cArgs: [UnsafePointer<CChar>?] = args.map { UnsafePointer(strdup($0)) } + [nil]
+            mp_input_run_cmd(input, &cArgs)
+            cArgs.forEach { free(UnsafeMutablePointer(mutating: $0)) }
         }
     }
 
@@ -220,6 +240,34 @@ class InputHelper: NSObject {
         return Int32(mask)
     }
 
+    func map(shortcut: String) -> (key: String, modifiers: NSEvent.ModifierFlags)? {
+        let inputKey = mp_input_get_key_from_name(shortcut)
+        // remove modifier bits and try to map key code (unicode, MP_KEY_*)
+        guard inputKey > 0, let key = map(keyCode: inputKey & ~Int32(modifierBits)) else { return nil }
+        let modifiers = modifierMap.filter { UInt32(inputKey) & $0.key != 0 }.map { $0.modifier }
+
+        return (key, NSEvent.ModifierFlags(modifiers))
+    }
+
+    func map(keyCode: Int32) -> String? {
+        // valid printable unicode range
+        if keyCode >= 32 && keyCode <= 0x10FFFF { return UnicodeScalar(Int(keyCode)).map { String($0) }}
+
+        // BS maps to NSDeleteCharacter, DEL maps to NSDeleteFunctionKey
+        // both of these map to the same visible character ⌦ (forward delete)
+        // work around this by manually mapping BS to NSBackspaceCharacter
+        if keyCode == MP_KEY_BACKSPACE { return String(UnicodeScalar(UInt8(NSBackspaceCharacter)))}
+
+        // try to map MP_KEY_* to kVK_* to string representation
+        if let code = keymap.first(where: { $0.to == keyCode })?.from,
+           let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true),
+           let char = NSEvent(cgEvent: event)?.charactersIgnoringModifiers {
+            return char
+        }
+
+        return nil
+    }
+
     private func map(button: Int) -> Int32 {
         let buttonMapping: [Int: Int32] = [
             0: SWIFT_MBTN_LEFT,
@@ -249,7 +297,17 @@ class InputHelper: NSObject {
         return String(utf16CodeUnits: chars, count: length)
     }
 
-    @objc func open(files: [String], append: Bool = false) {
+    func open(files: [String]) {
+        for (index, file) in files.enumerated() {
+            let action = index > 0 ? "append" :
+                (NSEvent.modifierFlags.contains(.shift) ? "append" : "replace")
+            let fileClean = cleanPath(file: file)
+
+            command(args: ["loadfile", fileClean, action])
+        }
+    }
+
+    @objc func handleDnd(files: [String], append: Bool = false) {
         lock.withLock {
             guard let input = input else { return }
 
@@ -258,11 +316,15 @@ class InputHelper: NSObject {
                 action = NSEvent.modifierFlags.contains(.shift) ? DND_APPEND : DND_REPLACE
             }
 
-            let filesClean = files.map { $0.hasPrefix("file:///.file/id=") ? (URL(string: $0)?.path ?? $0) : $0 }
+            let filesClean = files.map { cleanPath(file: $0) }
             var filesPtr = filesClean.map { UnsafeMutablePointer<CChar>(strdup($0)) }
             mp_input_drop_files(input, Int32(files.count), &filesPtr, action)
             for charPtr in filesPtr { free(UnsafeMutablePointer(mutating: charPtr)) }
         }
+    }
+
+    private func cleanPath(file: String) -> String {
+        return file.hasPrefix("file:///.file/id=") ? (URL(string: file)?.path ?? file) : file
     }
 
     private func useAltGr() -> Bool {

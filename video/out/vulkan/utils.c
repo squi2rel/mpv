@@ -23,6 +23,8 @@ bool mpvk_init(struct mpvk_ctx *vk, struct ra_ctx *ctx, const char *surface_ext)
     if (!vk->vkinst)
         goto error;
 
+    vk->inst_extensions = vk->vkinst->extensions;
+    vk->num_inst_extensions = vk->vkinst->num_extensions;
     return true;
 
 error:
@@ -34,10 +36,15 @@ void mpvk_uninit(struct mpvk_ctx *vk)
 {
     if (vk->surface) {
         mp_assert(vk->vkinst);
-        vkDestroySurfaceKHR(vk->vkinst->instance, vk->surface, NULL);
+        mp_assert(vk->vkinst->get_proc_addr);
+        PFN_vkDestroySurfaceKHR pDestroySurfaceKHR = (PFN_vkDestroySurfaceKHR)
+            vk->vkinst->get_proc_addr(vk->vkinst->instance, "vkDestroySurfaceKHR");
+        if (pDestroySurfaceKHR)
+            pDestroySurfaceKHR(vk->vkinst->instance, vk->surface, NULL);
         vk->surface = VK_NULL_HANDLE;
     }
 
+    TA_FREEP(&vk->extra_queues);
     pl_vk_inst_destroy(&vk->vkinst);
     pl_log_destroy(&vk->pllog);
 }

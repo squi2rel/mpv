@@ -68,6 +68,7 @@ struct sh_stream {
     bool commentary_track;      // container flag
     bool image;                 // video stream is an image
     bool still_image;           // video consists of multiple sparse still images
+    bool absent;                // the media provides no data for this stream
     int hls_bitrate;
     int *program_ids;
     int num_program_ids;
@@ -97,6 +98,23 @@ static inline bool sh_stream_has_program(const struct sh_stream *sh, int program
             return true;
     }
     return false;
+}
+
+// Return the dependent twin of the given base track (e.g. a Dolby Vision
+// enhancement-layer stream paired with the base layer), or NULL if none. Only
+// twin-track groups (exactly 2 members) of matching type are supported.
+static inline struct sh_stream *sh_stream_dependent_sibling(struct sh_stream *bl)
+{
+    if (!bl || !bl->group || bl->dependent_track)
+        return NULL;
+    if (bl->group->num_members != 2)
+        return NULL;
+    for (int i = 0; i < bl->group->num_members; i++) {
+        struct sh_stream *m = bl->group->members[i];
+        if (m && m != bl && m->dependent_track && m->type == bl->type)
+            return m->absent ? NULL : m;
+    }
+    return NULL;
 }
 
 struct mp_codec_params {
@@ -147,6 +165,8 @@ struct mp_codec_params {
     double fps;           // frames per second (set only if constant fps)
     bool reliable_fps;    // the fps field is definitely not broken
     int par_w, par_h;     // pixel aspect ratio (0 if unknown/square)
+    int dar_w, dar_h;     // display aspect ratio for any picture size, used
+                          // instead of par_w/par_h (0 if unknown)
     int disp_w, disp_h;   // display size
     int rotate;           // intended display rotation, in degrees, [0, 359]
     int stereo_mode;      // mp_stereo3d_mode (0 if none/unknown)
@@ -158,6 +178,7 @@ struct mp_codec_params {
     bool dovi;
     uint8_t dv_profile;
     uint8_t dv_level;
+    bool dv_el_present;     // BL and EL interleaved in this stream (Profile 7)
 
     // STREAM_VIDEO + STREAM_AUDIO
     int bits_per_coded_sample;

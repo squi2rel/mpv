@@ -104,8 +104,8 @@ static int64_t get_size(stream_t *s)
     struct priv *p = s->priv;
     struct stat st;
     if (fstat(p->fd, &st) == 0) {
-        if (st.st_size <= 0 && !s->seekable)
-            st.st_size = -1;
+        if (!S_ISREG(st.st_mode) && !s->seekable)
+            return -1;
         if (st.st_size >= 0)
             return st.st_size;
     }
@@ -341,6 +341,8 @@ static int open_f(stream_t *stream, const struct stream_open_args *args)
     }
 
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+    if (is_fdclose)
+        p->close = false;
     if (p->fd != 42) {
         s_close(stream);
         return STREAM_ERROR;

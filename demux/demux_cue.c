@@ -62,7 +62,7 @@ static bool try_open(struct timeline *tl, char *filename)
 
     struct demuxer_params p = {
         .stream_flags = tl->stream_origin,
-        .depth = tl->demuxer ? tl->demuxer->depth + 1 : 0,
+        .depth = tl->demuxer->depth + 1,
     };
 
     struct demuxer *d = demux_open_url(filename, &p, tl->cancel, tl->global);
@@ -108,7 +108,7 @@ static bool open_source(struct timeline *tl, char *filename)
     // are renamed.
 
     struct bstr cuefile =
-        bstr_strip_ext(bstr0(mp_basename(tl->demuxer->filename)));
+        mp_strip_ext(bstr0(mp_basename(tl->demuxer->filename)));
 
     DIR *d = opendir(bstrdup0(ctx, dirname));
     if (!d)

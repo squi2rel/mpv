@@ -73,6 +73,11 @@
 #define CLOCK_MONOTONIC_RAW 4
 #endif
 
+#ifndef WP_PRESENTATION_FEEDBACK_KIND_VARIABLE_RATE_SINCE_VERSION
+#define WP_PRESENTATION_FEEDBACK_KIND_FIXED_RATE 0x10
+#define WP_PRESENTATION_FEEDBACK_KIND_VARIABLE_RATE 0x20
+#endif
+
 // From the fractional scale protocol
 #define WAYLAND_SCALE_FACTOR 120.0
 
@@ -164,8 +169,10 @@ struct compositor_format {
 
 struct vo_wayland_feedback_pool {
     struct wp_presentation_feedback **fback;
+    int64_t *swap; // the swap each feedback belongs to
     struct vo_wayland_state *wl;
     int last_zero_copy;
+    int last_refresh_kind;
     int len;
 };
 
@@ -178,6 +185,8 @@ struct vo_wayland_output {
     uint32_t flags;
     int phys_width;
     int phys_height;
+    int mode_width;
+    int mode_height;
     int transform;
     int scale;
     double refresh_rate;
@@ -317,7 +326,9 @@ static int set_cursor_visibility(struct vo_wayland_seat *s, bool on);
 static bool spawn_cursor(struct vo_wayland_state *wl);
 
 static void add_feedback(struct vo_wayland_feedback_pool *fback_pool,
-                         struct wp_presentation_feedback *fback);
+                         struct wp_presentation_feedback *fback, int64_t swap);
+static int64_t feedback_swap(struct vo_wayland_feedback_pool *fback_pool,
+                             struct wp_presentation_feedback *fback);
 static void apply_keepaspect(struct vo_wayland_state *wl, int *width, int *height);
 static void get_compositor_preferred_description(struct vo_wayland_state *wl);
 static void get_shape_device(struct vo_wayland_state *wl, struct vo_wayland_seat *s);
@@ -340,6 +351,8 @@ static void set_surface_scaling(struct vo_wayland_state *wl);
 static void update_output_scaling(struct vo_wayland_state *wl);
 static void update_output_geometry(struct vo_wayland_state *wl);
 static void destroy_offer(struct vo_wayland_data_offer *o);
+static void apply_toplevel_config(struct vo_wayland_state *wl);
+static void apply_decorations(struct vo_wayland_state *wl);
 #if HAVE_WAYLAND_PROTOCOLS_1_48
 static char *session_file(void *talloc_ctx, const char *session, struct vo *vo);
 static char *read_session_id(void *talloc_ctx, struct vo_wayland_state *wl, const char *path);
@@ -1212,7 +1225,11 @@ static void seat_handle_caps(void *data, struct wl_seat *seat,
         get_shape_device(s->wl, s);
         wl_pointer_add_listener(s->pointer, &pointer_listener, s);
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && s->pointer) {
-        wl_pointer_destroy(s->pointer);
+        if (s->cursor_shape_device) {
+            wp_cursor_shape_device_v1_destroy(s->cursor_shape_device);
+            s->cursor_shape_device = NULL;
+        }
+        MP_WL_RELEASE_OR_DESTROY(wl_pointer, s->pointer, WL_POINTER_RELEASE_SINCE_VERSION);
         s->pointer = NULL;
     }
 
@@ -1220,7 +1237,7 @@ static void seat_handle_caps(void *data, struct wl_seat *seat,
         s->keyboard = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(s->keyboard, &keyboard_listener, s);
     } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && s->keyboard) {
-        wl_keyboard_destroy(s->keyboard);
+        MP_WL_RELEASE_OR_DESTROY(wl_keyboard, s->keyboard, WL_KEYBOARD_RELEASE_SINCE_VERSION);
         s->keyboard = NULL;
     }
 
@@ -1229,7 +1246,7 @@ static void seat_handle_caps(void *data, struct wl_seat *seat,
         wl_touch_set_user_data(s->touch, s);
         wl_touch_add_listener(s->touch, &touch_listener, s);
     } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && s->touch) {
-        wl_touch_destroy(s->touch);
+        MP_WL_RELEASE_OR_DESTROY(wl_touch, s->touch, WL_TOUCH_RELEASE_SINCE_VERSION);
         s->touch = NULL;
     }
 }
@@ -1572,8 +1589,8 @@ static void output_handle_geometry(void *data, struct wl_output *wl_output,
                                    int32_t transform)
 {
     struct vo_wayland_output *output = data;
-    output->make = talloc_strdup(output->wl, make);
-    output->model = talloc_strdup(output->wl, model);
+    ta_replace(output, output->make, make);
+    ta_replace(output, output->model, model);
     output->geometry.x0 = x;
     output->geometry.y0 = y;
     output->phys_width = phys_width;
@@ -1591,8 +1608,8 @@ static void output_handle_mode(void *data, struct wl_output *wl_output,
     if (!(flags & WL_OUTPUT_MODE_CURRENT))
         return;
 
-    output->geometry.x1 = width;
-    output->geometry.y1 = height;
+    output->mode_width = width;
+    output->mode_height = height;
     output->flags = flags;
     output->refresh_rate = (double)refresh * 0.001;
 }
@@ -1602,6 +1619,8 @@ static void output_handle_done(void *data, struct wl_output *wl_output)
     struct vo_wayland_output *o = data;
     struct vo_wayland_state *wl = o->wl;
 
+    o->geometry.x1 = o->mode_width;
+    o->geometry.y1 = o->mode_height;
     if (o->transform % 2)
         MPSWAP(int, o->geometry.x1, o->geometry.y1);
 
@@ -1645,7 +1664,7 @@ static void output_handle_name(void *data, struct wl_output *wl_output,
                                const char *name)
 {
     struct vo_wayland_output *output = data;
-    output->name = talloc_strdup(output->wl, name);
+    ta_replace(output, output->name, name);
 }
 
 static void output_handle_description(void *data, struct wl_output *wl_output,
@@ -1662,66 +1681,52 @@ static const struct wl_output_listener output_listener = {
     .description = output_handle_description,
 };
 
-static void surface_handle_enter(void *data, struct wl_surface *wl_surface,
-                                 struct wl_output *output)
+static void update_surface_outputs(struct vo_wayland_state *wl,
+                                   struct wl_output *output, bool entered)
 {
-    struct vo_wayland_state *wl = data;
-
     if (wl->current_output) {
         wl->old_output_geometry = wl->current_output->geometry;
         wl->old_geometry = wl->geometry;
     }
 
-    wl->current_output = NULL;
     int outputs = 0;
-    struct vo_wayland_output *o;
+    struct vo_wayland_output *o, *event_output = NULL, *last_output = NULL;
     wl_list_for_each(o, &wl->output_list, link) {
         if (o->output == output) {
-            wl->current_output = o;
-            wl->current_output->has_surface = true;
+            o->has_surface = entered;
+            event_output = o;
         }
-        if (o->has_surface)
+        if (o->has_surface) {
             ++outputs;
+            last_output = o;
+        }
     }
 
+    wl->current_output = entered ? event_output : last_output;
     if (outputs == 1)
         update_output_geometry(wl);
-
-    MP_VERBOSE(wl, "Surface entered output %s %s (%s) (0x%x), scale = %f, refresh rate = %f Hz\n",
-               wl->current_output->make, wl->current_output->model, wl->current_output->name,
-               wl->current_output->id, wl->scaling_factor, wl->current_output->refresh_rate);
-
     wl->pending_vo_events |= VO_EVENT_WIN_STATE;
+}
+
+static void surface_handle_enter(void *data, struct wl_surface *wl_surface,
+                                 struct wl_output *output)
+{
+    struct vo_wayland_state *wl = data;
+    update_surface_outputs(wl, output, true);
+
+    if (wl->current_output) {
+        MP_VERBOSE(wl, "Surface entered output %s %s (%s) (0x%x), scale = %f, refresh rate = %f Hz\n",
+                   wl->current_output->make, wl->current_output->model, wl->current_output->name,
+                   wl->current_output->id, wl->scaling_factor, wl->current_output->refresh_rate);
+    } else {
+        MP_VERBOSE(wl, "Surface entered unknown output\n");
+    }
 }
 
 static void surface_handle_leave(void *data, struct wl_surface *wl_surface,
                                  struct wl_output *output)
 {
-    struct vo_wayland_state *wl = data;
-
-    if (wl->current_output) {
-        wl->old_output_geometry = wl->current_output->geometry;
-        wl->old_geometry = wl->geometry;
-    }
-
-    int outputs = 0;
-    struct vo_wayland_output *o;
-    wl_list_for_each(o, &wl->output_list, link) {
-        if (o->output == output)
-            o->has_surface = false;
-        if (o->has_surface)
-            ++outputs;
-        if (o->output != output && o->has_surface)
-            wl->current_output = o;
-    }
-
-    if (!outputs)
-        wl->current_output = NULL;
-
-    if (outputs == 1)
-        update_output_geometry(wl);
-
-    wl->pending_vo_events |= VO_EVENT_WIN_STATE;
+    update_surface_outputs(data, output, false);
 }
 
 static void surface_handle_preferred_buffer_scale(void *data,
@@ -1777,6 +1782,12 @@ static const struct xdg_wm_base_listener xdg_wm_base_listener = {
 static void handle_surface_config(void *data, struct xdg_surface *surface,
                                   uint32_t serial)
 {
+    struct vo_wayland_state *wl = data;
+
+    wl->surface_configured = true;
+    wl->pending_vo_events |= VO_EVENT_EXPOSE;
+    apply_decorations(wl);
+    apply_toplevel_config(wl);
     xdg_surface_ack_configure(surface, serial);
 }
 
@@ -1788,55 +1799,70 @@ static void handle_toplevel_config(void *data, struct xdg_toplevel *toplevel,
                                    int32_t width, int32_t height, struct wl_array *states)
 {
     struct vo_wayland_state *wl = data;
-    struct mp_vo_opts *opts = wl->opts;
-    struct mp_rect old_geometry = wl->geometry;
+    struct vo_wayland_toplevel_pending_state *pending = &wl->pending_state;
+    struct vo_wayland_toplevel_pending_flags *flags = &pending->flags;
 
-    if (width < 0 || height < 0) {
-        MP_WARN(wl, "Compositor sent negative width/height values. Treating them as zero.\n");
-        width = height = 0;
-    }
+    pending->width = width;
+    pending->height = height;
+    *flags = (struct vo_wayland_toplevel_pending_flags){ 0 };
 
-    bool is_maximized = false;
-    bool is_fullscreen = false;
-    bool is_activated = false;
-    bool is_resizing = false;
-    bool is_suspended = false;
-    bool is_tiled = false;
     enum xdg_toplevel_state *state;
     wl_array_for_each(state, states) {
         switch (*state) {
         case XDG_TOPLEVEL_STATE_FULLSCREEN:
-            is_fullscreen = true;
+            flags->is_fullscreen = true;
             break;
         case XDG_TOPLEVEL_STATE_RESIZING:
-            is_resizing = true;
+            flags->is_resizing = true;
             break;
         case XDG_TOPLEVEL_STATE_ACTIVATED:
-            is_activated = true;
-            /*
-             * If we get an ACTIVATED state, we know it cannot be
-             * minimized, but it may not have been minimized
-             * previously, so we can't detect the exact state.
-             */
-            opts->window_minimized = false;
-            m_config_cache_write_opt(wl->opts_cache,
-                                     &opts->window_minimized);
+            flags->is_activated = true;
             break;
         case XDG_TOPLEVEL_STATE_TILED_TOP:
         case XDG_TOPLEVEL_STATE_TILED_LEFT:
         case XDG_TOPLEVEL_STATE_TILED_RIGHT:
         case XDG_TOPLEVEL_STATE_TILED_BOTTOM:
-            is_tiled = true;
+            flags->is_tiled = true;
             break;
         case XDG_TOPLEVEL_STATE_MAXIMIZED:
-            is_maximized = true;
+            flags->is_maximized = true;
             break;
         case XDG_TOPLEVEL_STATE_SUSPENDED:
-            is_suspended = true;
+            flags->is_suspended = true;
             break;
         }
     }
+}
 
+static void apply_toplevel_config(struct vo_wayland_state *wl)
+{
+    struct mp_vo_opts *opts = wl->opts;
+    struct mp_rect old_geometry = wl->geometry;
+    struct vo_wayland_toplevel_pending_state *pending = &wl->pending_state;
+    struct vo_wayland_toplevel_pending_flags *flags = &pending->flags;
+
+    wl->bounded_width = pending->bounded_width;
+    wl->bounded_height = pending->bounded_height;
+
+    int32_t width = pending->width;
+    int32_t height = pending->height;
+    bool is_maximized = flags->is_maximized;
+    bool is_fullscreen = flags->is_fullscreen;
+    bool is_activated = flags->is_activated;
+    bool is_resizing = flags->is_resizing;
+    bool is_suspended = flags->is_suspended;
+    bool is_tiled = flags->is_tiled;
+
+    if (is_activated) {
+        /*
+         * If we get an ACTIVATED state, we know it cannot be
+         * minimized, but it may not have been minimized
+         * previously, so we can't detect the exact state.
+         */
+        opts->window_minimized = false;
+        m_config_cache_write_opt(wl->opts_cache,
+                                 &opts->window_minimized);
+    }
     /* Only update the toplevel state values if either mpv already has
      * configured its initial geometry or if the compositor gives us some
      * initial state to use. */
@@ -1874,7 +1900,9 @@ static void handle_toplevel_config(void *data, struct xdg_toplevel *toplevel,
                                    opts->autofit_larger.wh_valid || opts->autofit_smaller.wh_valid;
         if (width && height && !autofit_or_geometry) {
             wl->initial_size_hint = true;
-            wl->window_size = (struct mp_rect){0, 0, width, height};
+            wl->window_size = (struct mp_rect){0, 0,
+                handle_round(wl->scaling, width), handle_round(wl->scaling, height)
+            };
             wl->geometry = wl->window_size;
         } else {
             wl->override_surface_local = true;
@@ -1934,8 +1962,6 @@ resize:
                    mp_rect_w(old_geometry), mp_rect_h(old_geometry),
                    mp_rect_w(wl->geometry), mp_rect_h(wl->geometry));
         wl->pending_vo_events |= VO_EVENT_RESIZE;
-    } else if (wl->resizing) {
-        wl->pending_vo_events |= VO_EVENT_EXPOSE;
     }
 
     wl->override_surface_local = width == 0 || height == 0 || wl->reconfigured;
@@ -1953,8 +1979,8 @@ static void handle_configure_bounds(void *data, struct xdg_toplevel *xdg_topleve
                                     int32_t width, int32_t height)
 {
     struct vo_wayland_state *wl = data;
-    wl->bounded_width = handle_round(wl->scaling, width);
-    wl->bounded_height = handle_round(wl->scaling, height);
+    wl->pending_state.bounded_width = width;
+    wl->pending_state.bounded_height = height;
 }
 
 static void handle_wm_capabilities(void *data, struct xdg_toplevel *xdg_toplevel,
@@ -2488,7 +2514,22 @@ static void configure_decorations(void *data,
                                   uint32_t mode)
 {
     struct vo_wayland_state *wl = data;
+    struct vo_wayland_toplevel_pending_state *pending = &wl->pending_state;
+
+    pending->new_decoration_mode = mode;
+}
+
+static void apply_decorations(struct vo_wayland_state *wl)
+{
     struct mp_vo_opts *opts = wl->opts;
+    struct vo_wayland_toplevel_pending_state *pending = &wl->pending_state;
+    uint32_t mode = pending->new_decoration_mode;
+
+    if (mode == 0) {
+        return;
+    }
+
+    pending->new_decoration_mode = 0;
 
     if (wl->requested_decoration && mode != wl->requested_decoration) {
         MP_DBG(wl,
@@ -2518,8 +2559,10 @@ static void presentation_set_clockid(void *data, struct wp_presentation *present
 {
     struct vo_wayland_state *wl = data;
 
-    if (clockid == CLOCK_MONOTONIC || clockid == CLOCK_MONOTONIC_RAW)
+    if (clockid == CLOCK_MONOTONIC || clockid == CLOCK_MONOTONIC_RAW) {
         wl->present_clock = true;
+        wl->present_clock_id = clockid;
+    }
 }
 
 static const struct wp_presentation_listener presentation_listener = {
@@ -2547,30 +2590,49 @@ static void feedback_presented(void *data, struct wp_presentation_feedback *fbac
         fback_pool->last_zero_copy = current_zero_copy;
     }
 
+    enum vo_refresh_kind kind = VO_REFRESH_UNKNOWN;
+    if (wp_presentation_feedback_get_version(fback) >= 3) {
+        if (flags & WP_PRESENTATION_FEEDBACK_KIND_FIXED_RATE) {
+            kind = VO_REFRESH_FIXED;
+        } else if (flags & WP_PRESENTATION_FEEDBACK_KIND_VARIABLE_RATE) {
+            kind = VO_REFRESH_VARIABLE;
+        }
+
+        if (fback_pool->last_refresh_kind != kind) {
+            static const char *const refresh_kind_names[] = {
+                [VO_REFRESH_UNKNOWN]  = "unknown",
+                [VO_REFRESH_FIXED]    = "fixed",
+                [VO_REFRESH_VARIABLE] = "variable",
+            };
+            MP_DBG(wl, "Presentation was done with %s refresh rate.\n", refresh_kind_names[kind]);
+            fback_pool->last_refresh_kind = kind;
+        }
+    }
+
+    int64_t swap = feedback_swap(fback_pool, fback);
     if (fback)
         remove_feedback(fback_pool, fback);
 
     wl->refresh_interval = (int64_t)refresh_nsec;
 
-    // Very similar to oml_sync_control, in this case we assume that every
-    // time the compositor receives feedback, a buffer swap has been already
-    // been performed.
-    //
-    // Notes:
-    //  - tv_sec_lo + tv_sec_hi is the equivalent of oml's ust
-    //  - seq_lo + seq_hi is the equivalent of oml's msc
-    //  - these values are updated every time the compositor receives feedback.
+    // The compositor may not predict the refresh, then the output's mode is
+    // the next best source, as in vo_wayland_wait_frame().
+    int64_t refresh = refresh_nsec;
+    if (!refresh && wl->current_output && wl->current_output->refresh_rate > 0)
+        refresh = 1e9 / wl->current_output->refresh_rate;
 
     int64_t sec = (uint64_t) tv_sec_lo + ((uint64_t) tv_sec_hi << 32);
     int64_t ust = MP_TIME_S_TO_NS(sec) + (uint64_t) tv_nsec;
     int64_t msc = (uint64_t) seq_lo + ((uint64_t) seq_hi << 32);
-    present_sync_update_values(wl->present, ust, msc);
+    present_sync_update_values(wl->present, mp_time_ns_from_clock(wl->present_clock_id, ust), msc,
+                               refresh, swap, kind);
 }
 
 static void feedback_discarded(void *data, struct wp_presentation_feedback *fback)
 {
     struct vo_wayland_feedback_pool *fback_pool = data;
     fback_pool->last_zero_copy = -1;
+    fback_pool->last_refresh_kind = -1;
     if (fback)
         remove_feedback(fback_pool, fback);
 }
@@ -2592,13 +2654,6 @@ static void frame_callback(void *data, struct wl_callback *callback, uint32_t ti
 
     wl->frame_callback = wl_surface_frame(wl->callback_surface);
     wl_callback_add_listener(wl->frame_callback, &frame_listener, wl);
-
-    wl->use_present = wl->present_clock && wl->opts->wl_present;
-    if (wl->use_present) {
-        struct wp_presentation_feedback *fback = wp_presentation_feedback(wl->presentation, wl->callback_surface);
-        add_feedback(wl->fback_pool, fback);
-        wp_presentation_feedback_add_listener(fback, &feedback_listener, wl->fback_pool);
-    }
 
     wl->frame_wait = false;
     wl->hidden = false;
@@ -2802,7 +2857,9 @@ static void registry_handle_add(void *data, struct wl_registry *reg, uint32_t id
         output->wl     = wl;
         output->id     = id;
         output->scale  = 1;
-        output->name   = "";
+        output->name   = talloc_strdup(output, "");
+        output->make   = talloc_strdup(output, "");
+        output->model  = talloc_strdup(output, "");
 
         ver = MPMIN(ver, 4); /* Cap at 4 in case new events are added later. */
         output->output = wl_registry_bind(reg, id, &wl_output_interface, ver);
@@ -2844,6 +2901,13 @@ static void registry_handle_add(void *data, struct wl_registry *reg, uint32_t id
         wl->shm = wl_registry_bind(reg, id, &wl_shm_interface, ver);
     }
 
+#ifdef WL_FIXES_ACK_GLOBAL_REMOVE
+    if (!strcmp(interface, wl_fixes_interface.name) && (ver >= 2) && found++) {
+        ver = 2;
+        wl->fixes = wl_registry_bind(reg, id, &wl_fixes_interface, ver);
+    }
+#endif
+
 #if HAVE_WAYLAND_PROTOCOLS_1_44
     if (!strcmp(interface, wp_color_representation_manager_v1_interface.name) && found++) {
         ver = 1;
@@ -2878,8 +2942,7 @@ static void registry_handle_add(void *data, struct wl_registry *reg, uint32_t id
     }
 
     if (!strcmp(interface, wp_presentation_interface.name) && found++) {
-        ver = MPMIN(ver, 2);
-        wl->present_v2 = ver == 2;
+        ver = MPMIN(ver, 3);
         wl->presentation = wl_registry_bind(reg, id, &wp_presentation_interface, ver);
         wp_presentation_add_listener(wl->presentation, &presentation_listener, wl);
     }
@@ -2953,23 +3016,30 @@ static void registry_handle_add(void *data, struct wl_registry *reg, uint32_t id
 static void registry_handle_remove(void *data, struct wl_registry *reg, uint32_t id)
 {
     struct vo_wayland_state *wl = data;
-    struct vo_wayland_output *output, *output_tmp;
-    wl_list_for_each_safe(output, output_tmp, &wl->output_list, link) {
+    struct vo_wayland_output *output;
+    wl_list_for_each(output, &wl->output_list, link) {
         if (output->id == id) {
+            if (output->has_surface || wl->current_output == output)
+                update_surface_outputs(wl, output->output, false);
             remove_output(output);
-            if (wl_list_length(&wl->output_list) == 0)
-                wl->current_output = NULL;
-            return;
+            goto ack_global_remove;
         }
     }
 
-    struct vo_wayland_seat *seat, *seat_tmp;
-    wl_list_for_each_safe(seat, seat_tmp, &wl->seat_list, link) {
+    struct vo_wayland_seat *seat;
+    wl_list_for_each(seat, &wl->seat_list, link) {
         if (seat->id == id) {
             remove_seat(seat);
-            return;
+            goto ack_global_remove;
         }
     }
+
+ack_global_remove:
+#ifdef WL_FIXES_ACK_GLOBAL_REMOVE
+    if (wl->fixes)
+        wl_fixes_ack_global_remove(wl->fixes, reg, id);
+#endif
+    return;
 }
 
 static const struct wl_registry_listener registry_listener = {
@@ -2979,18 +3049,30 @@ static const struct wl_registry_listener registry_listener = {
 
 /* Static functions */
 static void add_feedback(struct vo_wayland_feedback_pool *fback_pool,
-                         struct wp_presentation_feedback *fback)
+                         struct wp_presentation_feedback *fback, int64_t swap)
 {
     for (int i = 0; i < fback_pool->len; ++i) {
         if (!fback_pool->fback[i]) {
             fback_pool->fback[i] = fback;
+            fback_pool->swap[i] = swap;
             break;
         } else if (i == fback_pool->len - 1) {
             // Shouldn't happen in practice.
             wp_presentation_feedback_destroy(fback_pool->fback[i]);
             fback_pool->fback[i] = fback;
+            fback_pool->swap[i] = swap;
         }
     }
+}
+
+static int64_t feedback_swap(struct vo_wayland_feedback_pool *fback_pool,
+                             struct wp_presentation_feedback *fback)
+{
+    for (int i = 0; i < fback_pool->len; ++i) {
+        if (fback_pool->fback[i] == fback)
+            return fback_pool->swap[i];
+    }
+    return 0;
 }
 
 static void apply_keepaspect(struct vo_wayland_state *wl, int *width, int *height)
@@ -3120,14 +3202,16 @@ static bool check_for_resize(struct vo_wayland_state *wl, int edge_pixels,
     *edges = 0;
 
     edge_pixels = handle_round(wl->scaling, edge_pixels);
-    if (pos[0] < edge_pixels)
+    if (pos[0] < edge_pixels) {
         *edges |= XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
-    if (pos[0] >= (mp_rect_w(wl->geometry) - edge_pixels))
+    } else if (pos[0] >= (mp_rect_w(wl->geometry) - edge_pixels)) {
         *edges |= XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
-    if (pos[1] < edge_pixels)
+    }
+    if (pos[1] < edge_pixels) {
         *edges |= XDG_TOPLEVEL_RESIZE_EDGE_TOP;
-    if (pos[1] >= (mp_rect_h(wl->geometry) - edge_pixels))
+    } else if (pos[1] >= (mp_rect_h(wl->geometry) - edge_pixels)) {
         *edges |= XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+    }
 
     return *edges != 0;
 }
@@ -3469,9 +3553,7 @@ static void remove_output(struct vo_wayland_output *out)
     MP_VERBOSE(out->wl, "Deregistering output %s %s (%s) (0x%x)\n", out->make,
                out->model, out->name, out->id);
     wl_list_remove(&out->link);
-    wl_output_destroy(out->output);
-    talloc_free(out->make);
-    talloc_free(out->model);
+    MP_WL_RELEASE_OR_DESTROY(wl_output, out->output, WL_OUTPUT_RELEASE_SINCE_VERSION);
     talloc_free(out);
 }
 
@@ -3536,18 +3618,11 @@ static void remove_seat(struct vo_wayland_seat *seat)
     wl_list_remove(&seat->link);
     if (seat == seat->wl->last_button_seat)
         seat->wl->last_button_seat = NULL;
-    if (seat->keyboard)
-        wl_keyboard_destroy(seat->keyboard);
-    if (seat->pointer)
-        wl_pointer_destroy(seat->pointer);
-    if (seat->touch)
-        wl_touch_destroy(seat->touch);
+    seat_handle_caps(seat, seat->seat, 0);
     if (seat->data_device)
-        wl_data_device_destroy(seat->data_device);
+        wl_data_device_release(seat->data_device);
     if (seat->text_input)
         zwp_text_input_v3_destroy(seat->text_input->text_input);
-    if (seat->cursor_shape_device)
-        wp_cursor_shape_device_v1_destroy(seat->cursor_shape_device);
     if (seat->xkb_keymap)
         xkb_keymap_unref(seat->xkb_keymap);
     if (seat->xkb_state)
@@ -3575,7 +3650,7 @@ static void remove_seat(struct vo_wayland_seat *seat)
     if (seat->data_source)
         wl_data_source_destroy(seat->data_source);
 
-    wl_seat_destroy(seat->seat);
+    MP_WL_RELEASE_OR_DESTROY(wl_seat, seat->seat, WL_SEAT_RELEASE_SINCE_VERSION);
     talloc_free(seat);
 }
 
@@ -3633,14 +3708,12 @@ static void set_color_management(struct vo_wayland_state *wl, struct pl_color_sp
         goto nosupport;
 
     struct wp_image_description_v1 *image_description;
-#if PL_API_VER >= 362
     // scRGB has dedicated creator, and not using the generic one.
     if (color->transfer == PL_COLOR_TRC_SCRGB && wl->supports_scrgb) {
         image_description = wp_color_manager_v1_create_windows_scrgb(wl->color_manager);
         cm_dispatch_color_queue(wl, image_description);
         return;
     }
-#endif
 
     int primaries = wl->primaries_map[color->primaries];
     int transfer = wl->transfer_map[color->transfer];
@@ -3889,12 +3962,22 @@ static int set_cursor_visibility_all_seats(struct vo_wayland_state *wl, bool on)
 static void set_geometry(struct vo_wayland_state *wl, bool resize)
 {
     struct vo *vo = wl->vo;
+    struct mp_vo_opts *opts = wl->opts;
     if (!wl->current_output)
         return;
 
+    bool autofit_or_geometry = opts->geometry.wh_valid || opts->autofit.wh_valid ||
+                               opts->autofit_larger.wh_valid || opts->autofit_smaller.wh_valid;
     struct vo_win_geometry geo;
     struct mp_rect screenrc = wl->current_output->geometry;
-    vo_calc_window_geometry(vo, wl->opts, &screenrc, &screenrc, wl->scaling_factor, false, &geo, NULL);
+    struct m_geometry bounds = {
+        .w = handle_round(wl->scaling, wl->bounded_width),
+        .h = handle_round(wl->scaling, wl->bounded_height),
+        .wh_valid = opts->wl_configure_bounds == 1 ||
+            (opts->wl_configure_bounds == -1 && !autofit_or_geometry),
+    };
+    vo_calc_window_geometry(vo, opts, &screenrc, &screenrc, wl->scaling_factor,
+                            false, &geo, &bounds);
     vo_apply_window_geometry(vo, &geo);
 
     int gcd = mp_gcd(vo->dwidth, vo->dheight);
@@ -3956,25 +4039,6 @@ static void set_surface_scaling(struct vo_wayland_state *wl)
     wl->scaling_factor = wl->scaling / WAYLAND_SCALE_FACTOR;
     rescale_geometry(wl, old_scale);
     wl->pending_vo_events |= VO_EVENT_DPI;
-}
-
-static void set_window_bounds(struct vo_wayland_state *wl)
-{
-    // If the user has set geometry/autofit and the option is auto,
-    // don't use these.
-    if (wl->opts->wl_configure_bounds == -1 && (wl->opts->geometry.wh_valid ||
-        wl->opts->autofit.wh_valid || wl->opts->autofit_larger.wh_valid ||
-        wl->opts->autofit_smaller.wh_valid))
-    {
-        return;
-    }
-
-    apply_keepaspect(wl, &wl->bounded_width, &wl->bounded_height);
-
-    if (wl->bounded_width && wl->bounded_width < wl->window_size.x1)
-        wl->window_size.x1 = wl->bounded_width;
-    if (wl->bounded_height && wl->bounded_height < wl->window_size.y1)
-        wl->window_size.y1 = wl->bounded_height;
 }
 
 static bool single_output_spanned(struct vo_wayland_state *wl)
@@ -4091,7 +4155,8 @@ static void update_output_geometry(struct vo_wayland_state *wl)
         force_resize = true;
     }
 
-    if (!mp_rect_equals(&wl->old_output_geometry, &wl->current_output->geometry)) {
+    if (wl->current_output &&
+        !mp_rect_equals(&wl->old_output_geometry, &wl->current_output->geometry)) {
         set_geometry(wl, false);
         force_resize = true;
     }
@@ -4121,6 +4186,13 @@ static int update_window_title(struct vo_wayland_state *wl, const char *title)
     return VO_TRUE;
 }
 
+static void display_error(struct vo_wayland_state *wl)
+{
+    MP_FATAL(wl, "Error occurred on the display fd\n");
+    wl->display_fd = -1;
+    mp_input_put_key(wl->vo->input_ctx, MP_KEY_CLOSE_WIN);
+}
+
 static void wayland_dispatch_events(struct vo_wayland_state *wl, int nfds, int64_t timeout_ns)
 {
     if (wl->display_fd == -1)
@@ -4131,8 +4203,12 @@ static void wayland_dispatch_events(struct vo_wayland_state *wl, int nfds, int64
         {.fd = wl->wakeup_pipe[0], .events = POLLIN },
     };
 
-    while (wl_display_prepare_read(wl->display) != 0)
-        wl_display_dispatch_pending(wl->display);
+    while (wl_display_prepare_read(wl->display) != 0) {
+        if (wl_display_dispatch_pending(wl->display) < 0) {
+            display_error(wl);
+            return;
+        }
+    }
     wl_display_flush(wl->display);
 
     mp_poll(fds, nfds, timeout_ns);
@@ -4143,11 +4219,8 @@ static void wayland_dispatch_events(struct vo_wayland_state *wl, int nfds, int64
         wl_display_cancel_read(wl->display);
     }
 
-    if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-        MP_FATAL(wl, "Error occurred on the display fd\n");
-        wl->display_fd = -1;
-        mp_input_put_key(wl->vo->input_ctx, MP_KEY_CLOSE_WIN);
-    }
+    if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+        display_error(wl);
 
     if (fds[1].revents & POLLIN)
         mp_flush_wakeup_pipe(wl->wakeup_pipe[0]);
@@ -4194,6 +4267,12 @@ bool vo_wayland_check_visible(struct vo *vo)
     struct vo_wayland_state *wl = vo->wl;
     bool render = !wl->hidden || wl->opts->force_render;
     wl->frame_wait = true;
+    wl->use_present = wl->present_clock && wl->opts->wl_present;
+    if (render && wl->use_present) {
+        struct wp_presentation_feedback *fback = wp_presentation_feedback(wl->presentation, wl->callback_surface);
+        add_feedback(wl->fback_pool, fback, wl->present->swaps + 1);
+        wp_presentation_feedback_add_listener(fback, &feedback_listener, wl->fback_pool);
+    }
     return render;
 }
 
@@ -4425,8 +4504,11 @@ void vo_wayland_handle_color(struct vo_wayland_state *wl, struct mp_image_params
         return;
     }
     wl->last_hint_params = *params;
-    if (color_space_changed)
+    if (color_space_changed) {
         set_color_management(wl, &params->color);
+    } else {
+        params->color = wl->current_params.color;
+    }
 #if HAVE_WAYLAND_PROTOCOLS_1_44
     if (color_repr_changed)
         set_color_representation(wl, params);
@@ -4435,17 +4517,18 @@ void vo_wayland_handle_color(struct vo_wayland_state *wl, struct mp_image_params
 #endif
 }
 
-
 void vo_wayland_handle_scale(struct vo_wayland_state *wl)
 {
-    int width, height;
-    if (!wl->override_surface_local && mp_rect_w(wl->surface_local) != 0 &&
-                                       mp_rect_h(wl->surface_local) != 0) {
-        width = mp_rect_w(wl->surface_local);
-        height = mp_rect_h(wl->surface_local);
-    } else {
-        width = lround(mp_rect_w(wl->geometry) / wl->scaling_factor);
-        height = lround(mp_rect_h(wl->geometry) / wl->scaling_factor);
+    int width = mp_rect_w(wl->surface_local);
+    int height = mp_rect_h(wl->surface_local);
+    int buffer_width = mp_rect_w(wl->geometry);
+    int buffer_height = mp_rect_h(wl->geometry);
+
+    if (wl->override_surface_local || !width || !height ||
+        handle_round(wl->scaling, width) != buffer_width ||
+        handle_round(wl->scaling, height) != buffer_height) {
+        width = lround(buffer_width / wl->scaling_factor);
+        height = lround(buffer_height / wl->scaling_factor);
     }
     wp_viewport_set_destination(wl->viewport, width, height);
 }
@@ -4622,11 +4705,13 @@ bool vo_wayland_init(struct vo *vo)
     if (wl->presentation) {
         wl->fback_pool = talloc_zero(wl, struct vo_wayland_feedback_pool);
         wl->fback_pool->wl = wl;
-        wl->fback_pool->len = VO_MAX_SWAPCHAIN_DEPTH;
-        wl->fback_pool->last_zero_copy = -1,
+        wl->fback_pool->len = VO_MAX_SWAPCHAIN_DEPTH + 2;
+        wl->fback_pool->last_zero_copy = -1;
+        wl->fback_pool->last_refresh_kind = -1;
         wl->fback_pool->fback = talloc_zero_array(wl->fback_pool, struct wp_presentation_feedback *,
                                                   wl->fback_pool->len);
-        wl->present = mp_present_initialize(wl, wl->opts, VO_MAX_SWAPCHAIN_DEPTH);
+        wl->fback_pool->swap = talloc_zero_array(wl->fback_pool, int64_t, wl->fback_pool->len);
+        wl->present = mp_present_initialize(wl);
     } else {
         MP_VERBOSE(wl, "Compositor doesn't support the %s protocol!\n",
                    wp_presentation_interface.name);
@@ -4681,11 +4766,18 @@ bool vo_wayland_init(struct vo *vo)
 
     wl->frame_callback = wl_surface_frame(wl->callback_surface);
     wl_callback_add_listener(wl->frame_callback, &frame_listener, wl);
+
+    // Do a commit without any buffer attached to ensure the compositor
+    // configures the surface.
     wl_surface_commit(wl->surface);
 
-    /* Do another roundtrip to ensure all of the above is initialized
-     * before mpv does anything else. */
-    wl_display_roundtrip(wl->display);
+    // Block until the compositor has configured the surface. Since all requests
+    // are processed in order, this also ensures that all requests preceding
+    // the above surface commit have also been seen by the compositor.
+    while (!wl->surface_configured) {
+        if (wl_display_dispatch(wl->display) < 0)
+            goto err;
+    }
 
     return true;
 
@@ -4714,9 +4806,6 @@ bool vo_wayland_reconfig(struct vo *vo)
 
     if (wl->geometry_configured && wl->opts->auto_window_resize)
         wl->reconfigured = true;
-
-    if (wl->opts->wl_configure_bounds)
-        set_window_bounds(wl);
 
     if (wl->opts->cursor_passthrough)
         set_input_region(wl, true);
@@ -4865,6 +4954,11 @@ void vo_wayland_uninit(struct vo *vo)
     if (wl->shm)
         wl_shm_destroy(wl->shm);
 
+#ifdef WL_FIXES_ACK_GLOBAL_REMOVE
+    if (wl->fixes)
+        wl_fixes_destroy(wl->fixes);
+#endif
+
     if (wl->single_pixel_manager)
         wp_single_pixel_buffer_manager_v1_destroy(wl->single_pixel_manager);
 
@@ -4945,8 +5039,8 @@ void vo_wayland_wait_frame(struct vo_wayland_state *wl)
      * 3. refresh rate of the output reported by the compositor
      * 4. make up crap if vblank_time is still <= 0 (better than nothing) */
 
-    if (wl->use_present && wl->present->head)
-        vblank_time = wl->present->head->vsync_duration;
+    if (wl->use_present)
+        vblank_time = wl->present->vsync_duration;
 
     if (vblank_time <= 0 && wl->refresh_interval > 0)
         vblank_time = wl->refresh_interval;

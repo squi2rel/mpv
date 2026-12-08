@@ -18,12 +18,16 @@
 #ifndef MPLAYER_WAYLAND_COMMON_H
 #define MPLAYER_WAYLAND_COMMON_H
 
+#include <time.h>
 #include <wayland-client.h>
 
 #include "input/event.h"
 #include "video/mp_image.h"
 #include "vo.h"
 #include "xdg-activation-v1.h"
+
+#define MP_WL_RELEASE_OR_DESTROY(type, object, since) \
+    (type##_get_version(object) >= (since) ? type##_release : type##_destroy)(object)
 
 struct compositor_format;
 struct vo_wayland_seat;
@@ -33,6 +37,24 @@ struct vo_wayland_data_offer;
 struct drm_format {
     uint32_t format;
     uint64_t modifier;
+};
+
+struct vo_wayland_toplevel_pending_flags {
+    bool is_maximized;
+    bool is_fullscreen;
+    bool is_activated;
+    bool is_resizing;
+    bool is_suspended;
+    bool is_tiled;
+};
+
+struct vo_wayland_toplevel_pending_state {
+    int32_t bounded_width;
+    int32_t bounded_height;
+    int32_t width;
+    int32_t height;
+    struct vo_wayland_toplevel_pending_flags flags;
+    uint32_t new_decoration_mode;
 };
 
 struct vo_wayland_state {
@@ -46,6 +68,7 @@ struct vo_wayland_state {
     struct wl_display       *display;
     struct wl_registry      *registry;
     struct wl_shm           *shm;
+    struct wl_fixes         *fixes;
     struct wl_surface       *surface;
     struct wl_surface       *osd_surface;
     struct wl_subsurface    *osd_subsurface;
@@ -69,6 +92,7 @@ struct vo_wayland_state {
     bool override_surface_local;
 
     /* State */
+    struct vo_wayland_toplevel_pending_state pending_state;
     bool activated;
     bool focused;
     bool frame_wait;
@@ -83,6 +107,7 @@ struct vo_wayland_state {
     bool state_change;
     bool tiled;
     bool toplevel_configured;
+    bool surface_configured;
     int display_fd;
     int mouse_x;
     int mouse_y;
@@ -156,7 +181,7 @@ struct vo_wayland_state {
     struct mp_present *present;
     int64_t refresh_interval;
     bool present_clock;
-    bool present_v2;
+    clockid_t present_clock_id;
     bool use_present;
 
     /* single-pixel-buffer */

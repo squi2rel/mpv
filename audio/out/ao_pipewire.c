@@ -195,7 +195,7 @@ static void on_process(void *userdata)
     int64_t end_time = mp_time_ns();
     end_time += MP_TIME_S_TO_NS(nframes) / ao->samplerate;
     end_time += MP_TIME_S_TO_NS(time.delay) * time.rate.num / time.rate.denom;
-    end_time += MP_TIME_S_TO_NS(time.queued) / ao->samplerate;
+    end_time += MP_TIME_S_TO_NS(time.queued / ao->sstride) / ao->samplerate;
     end_time += MP_TIME_S_TO_NS(time.buffered) / ao->samplerate;
     end_time -= pw_stream_get_nsec(p->stream) - time.now;
 
@@ -624,8 +624,11 @@ static int init(struct ao *ao)
             .channels = ao->channels.num,
         };
 
-        for (int i = 0; i < ao->channels.num; i++)
-            audio_info.position[i] = mp_speaker_id_to_spa(ao, ao->channels.speaker[i]);
+        bool unknown = mp_chmap_is_unknown(&ao->channels);
+        for (int i = 0; i < ao->channels.num; i++) {
+            audio_info.position[i] = unknown ? SPA_AUDIO_CHANNEL_AUX0 + i
+                                             : mp_speaker_id_to_spa(ao, ao->channels.speaker[i]);
+        }
 
         params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &audio_info);
         if (!params[0])
@@ -668,7 +671,7 @@ static int init(struct ao *ao)
 
     pw_thread_loop_unlock(p->loop);
 
-    if (p->init_state == INIT_STATE_ERROR)
+    if (p->init_state != INIT_STATE_SUCCESS)
         goto error;
 
     return 0;
