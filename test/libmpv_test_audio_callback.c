@@ -554,6 +554,52 @@ static void test_missing_registration(void)
     free_wav_source(&source);
 }
 
+static void test_paused_audio_callback(void)
+{
+    struct cb_state state = {0};
+    struct wav_source source = {0};
+
+    expect_audio(&state, 2, SPK_BIT(FL) | SPK_BIT(FR), layout_stereo);
+    create_context();
+    make_wav_source(&source, 500, 2, 0);
+    register_audio_stream(&source);
+    set_option_string_checked("pause", "yes");
+    mpv_set_audio_output_callback(ctx, audio_cb, &state);
+    initialize_context();
+
+    load_audio("audcb://audio.wav");
+    int64_t deadline = mpv_get_time_ns(ctx) + 5 * NS_PER_S;
+    bool loaded = false;
+    while (mpv_get_time_ns(ctx) < deadline) {
+        mpv_event *event = mpv_wait_event(ctx, 0.1);
+        if (event->event_id == MPV_EVENT_FILE_LOADED) {
+            loaded = true;
+            break;
+        }
+        if (event->event_id == MPV_EVENT_END_FILE)
+            fail("paused audio ended before playback started\n");
+    }
+    if (!loaded)
+        fail("timed out loading paused audio\n");
+
+    sleep_ms(150);
+    if (atomic_load(&state.callbacks))
+        fail("audio callback ran before playback started\n");
+
+    set_property_string("pause", "no");
+    mpv_event_end_file end = wait_end_file();
+    if (end.reason != MPV_END_FILE_REASON_EOF)
+        fail("expected EOF after unpausing, got reason %d error %d\n",
+             end.reason, end.error);
+
+    mpv_set_audio_output_callback(ctx, NULL, NULL);
+    if (!atomic_load(&state.callbacks) || atomic_load(&state.bad_info))
+        fail("invalid audio callbacks after unpausing\n");
+
+    destroy_context();
+    free_wav_source(&source);
+}
+
 static void test_slow_callback_drops(void)
 {
     struct cb_state state = {.slow = true};
@@ -606,6 +652,8 @@ int main(int argc, char *argv[])
     test_dolby_decode_pcm();
     printf(fmt, "test_missing_registration");
     test_missing_registration();
+    printf(fmt, "test_paused_audio_callback");
+    test_paused_audio_callback();
     printf(fmt, "test_slow_callback_drops");
     test_slow_callback_drops();
     printf("================ SHUTDOWN ================\n");

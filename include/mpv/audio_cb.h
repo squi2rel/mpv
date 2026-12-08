@@ -100,8 +100,14 @@ typedef void (*mpv_audio_output_cb_fn)(
  *
  * Replacing or unregistering the callback waits for any active callback to
  * finish, so the previous userdata may be freed after this function returns.
- * The callback must not call this function or destroy/terminate the same mpv
- * instance.
+ *
+ * The callback runs on an internal output thread. It must not call either
+ * output callback setter, destroy/terminate the same mpv instance, or call
+ * synchronous APIs that access the core (such as mpv_command(),
+ * mpv_get_property(), or mpv_set_property()). These calls can deadlock with
+ * output shutdown. Use the corresponding asynchronous APIs instead. The
+ * callback must also not wait for a thread making such calls or for an
+ * asynchronous request to complete.
  */
 MPV_EXPORT void mpv_set_audio_output_callback(
     mpv_handle *ctx,

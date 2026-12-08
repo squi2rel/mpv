@@ -331,14 +331,20 @@ static void flip_page(struct vo *vo)
 
     size_t frame_bytes = (size_t)bytes;
     struct cb_frame *frame =
-        talloc_size(NULL, sizeof(*frame) + frame_bytes);
+        talloc_zero_size(NULL, sizeof(*frame) + frame_bytes);
     if (!frame)
         return;
 
     *frame = (struct cb_frame){
         .info = p->frame_info,
     };
-    memcpy(frame->data, p->frame->planes[0], frame_bytes);
+    // Image allocation and rendering do not initialize row padding. Do not
+    // expose those bytes through the callback's stride * height buffer.
+    for (int y = 0; y < p->frame->h; y++) {
+        ptrdiff_t offset = (ptrdiff_t)y * p->frame->stride[0];
+        memcpy(frame->data + offset, p->frame->planes[0] + offset,
+               (size_t)p->frame->w * 4);
+    }
 
     mp_mutex_lock(&p->lock);
     enqueue_frame_locked(p, frame);
@@ -403,7 +409,6 @@ static MP_THREAD_VOID callback_thread(void *arg)
 const struct vo_driver video_out_callback = {
     .description = "libmpv video output callback",
     .name = "callback",
-    .caps = VO_CAP_ROTATE90 | VO_CAP_VFLIP,
     .preinit = preinit,
     .query_format = query_format,
     .reconfig = reconfig,

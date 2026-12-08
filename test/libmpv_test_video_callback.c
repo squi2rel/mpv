@@ -36,6 +36,9 @@ struct cb_state {
     atomic_uint_fast64_t last_sequence;
     atomic_uint_fast64_t dropped_frames;
     atomic_bool bad_info;
+    int expected_width;
+    int expected_height;
+    int rotation;
     bool slow;
 };
 
@@ -74,6 +77,40 @@ static void video_cb(void *userdata, const void *data,
                (info->flags & ~(MPV_VIDEO_OUTPUT_CB_FLAG_REPEAT |
                                 MPV_VIDEO_OUTPUT_CB_FLAG_REDRAW |
                                 MPV_VIDEO_OUTPUT_CB_FLAG_STILL));
+
+    if (!bad && state->expected_width) {
+        bad = info->width != state->expected_width ||
+              info->height != state->expected_height;
+        if (!bad) {
+            // The source has a red upper half and a blue lower half. Check
+            // pixels as well as dimensions, including rotations by 180 degrees.
+            const uint8_t *pixels = data;
+            for (int y = 0; y < 2; y++) {
+                for (int x = 0; x < 2; x++) {
+                    int px = info->width * (1 + 2 * x) / 4;
+                    int py = info->height * (1 + 2 * y) / 4;
+                    const uint8_t *pixel = pixels + (size_t)py * info->stride +
+                                           (size_t)px * 4;
+                    bool red = state->rotation == 90 ? x == 1 :
+                               state->rotation == 180 ? y == 1 :
+                               state->rotation == 270 ? x == 0 : y == 0;
+                    if (pixel[red ? 0 : 2] < 200 || pixel[1] > 30 ||
+                        pixel[red ? 2 : 0] > 30 || pixel[3] != 255)
+                        bad = true;
+                }
+            }
+        }
+    }
+    if (!bad) {
+        const uint8_t *pixels = data;
+        for (int y = 0; y < info->height; y++) {
+            const uint8_t *row = pixels + (size_t)y * info->stride;
+            for (size_t x = (size_t)info->width * 4; x < info->stride; x++) {
+                if (row[x])
+                    bad = true;
+            }
+        }
+    }
 
     uint64_t count = atomic_load(&state->callbacks);
     uint64_t last_sequence = atomic_load(&state->last_sequence);
@@ -176,15 +213,27 @@ static void load_video(const char *source)
     command(cmd);
 }
 
-static void test_video_callback(void)
+static void test_video_callback(int rotation, int width, int height)
 {
-    struct cb_state state = {0};
+    struct cb_state state = {
+        .expected_width = rotation % 180 ? height : width,
+        .expected_height = rotation % 180 ? width : height,
+        .rotation = rotation,
+    };
 
     create_context();
+    char angle[16];
+    snprintf(angle, sizeof(angle), "%d", rotation);
+    set_option_string_checked("video-rotate", angle);
     mpv_set_video_output_callback(ctx, video_cb, &state);
     initialize_context();
 
-    load_video("av://lavfi:testsrc=size=64x48:rate=20:d=0.3");
+    char source[256];
+    snprintf(source, sizeof(source),
+             "av://lavfi:testsrc=size=%dx%d:rate=20:d=0.3,format=rgb24,"
+             "drawbox=color=red:t=fill,"
+             "drawbox=x=0:y=ih/2:w=iw:h=ih/2:color=blue:t=fill", width, height);
+    load_video(source);
     mpv_event_end_file end = {0};
     bool got_end = false;
     if (!wait_callbacks(&state, 1, &end, &got_end))
@@ -259,7 +308,15 @@ int main(int argc, char *argv[])
 
     const char *fmt = "================ TEST: %s ================\n";
     printf(fmt, "test_video_callback");
-    test_video_callback();
+    test_video_callback(0, 64, 48);
+    printf(fmt, "test_video_callback_padding");
+    test_video_callback(0, 17, 19);
+    printf(fmt, "test_video_callback_rotate_90");
+    test_video_callback(90, 64, 48);
+    printf(fmt, "test_video_callback_rotate_180");
+    test_video_callback(180, 64, 48);
+    printf(fmt, "test_video_callback_rotate_270");
+    test_video_callback(270, 64, 48);
     printf(fmt, "test_missing_registration");
     test_missing_registration();
     printf(fmt, "test_slow_callback_drops");

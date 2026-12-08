@@ -120,7 +120,7 @@ static void drain_locked(struct ao *ao)
 {
     struct priv *p = ao->priv;
 
-    if (p->paused)
+    if (p->paused || !p->playing)
         return;
 
     double now = mp_time_sec();
@@ -333,7 +333,7 @@ static MP_THREAD_VOID callback_thread(void *arg)
 
     while (1) {
         mp_mutex_lock(&p->lock);
-        while (!p->terminate && (p->paused || !p->first))
+        while (!p->terminate && (p->paused || !p->playing || !p->first))
             mp_cond_wait(&p->wakeup, &p->lock);
 
         if (p->terminate) {
